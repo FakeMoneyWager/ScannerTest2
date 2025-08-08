@@ -63,6 +63,15 @@ class BarcodeScanningActivity : AppCompatActivity() {
         scanCtrl.restoreCameraState()
     }
 
+    /**
+     * Called every time the activity comes into the foreground.
+     * We use this to re-validate the scan controller's state, in case the user
+     * deleted the currently active item from the gallery.
+     */
+    override fun onResume() {
+        super.onResume()
+        scanCtrl.validateCurrentScanState()
+    }
     override fun onDestroy() {
         super.onDestroy()
         cameraCtrl.release()

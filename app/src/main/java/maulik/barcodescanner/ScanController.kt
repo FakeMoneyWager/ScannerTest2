@@ -283,6 +283,38 @@ class ScanController(
 
     /* ─────────────────────────  restore state  ───────────────────────── */
 
+    /**
+     * Checks if the currently held `lastScannedValue` is still valid in the database.
+     * If not (e.g., it was deleted from the gallery), this function resets the state.
+     * This should be called from the Activity's `onResume` to handle returning from other screens.
+     */
+    fun validateCurrentScanState() {
+        // If there's no scan value, there's nothing to validate.
+        val currentScan = lastScannedValue ?: return
+
+        scope.launch {
+            // Check the database on a background thread.
+            val log = withContext(Dispatchers.IO) {
+                // This assumes `getLogById` returns null if the entry is not found.
+                AppDatabase.getInstance(ctx).scanLogDao().getLogById(currentScan)
+            }
+
+            // If the log is null, the item was deleted from the gallery.
+            if (log == null) {
+                // Switch to the main thread to update state and UI.
+                withContext(Dispatchers.Main) {
+                    Log.i(TAG, "Current scan '$currentScan' was deleted. Resetting state.")
+                    lastScannedValue = null
+                    photoObserverJob?.cancel() // Stop observing the old data
+                    photoHistory.clear()
+                    updateUiState() // Refresh the UI to its initial "Scan QR 1ST!" state
+                }
+            }
+        }
+    }
+
+    /* ─────────────────────────  restore state  ───────────────────────── */
+
     fun restoreCameraState() {
         scope.launch(Dispatchers.IO) {
             val sel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)

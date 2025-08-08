@@ -1,19 +1,26 @@
 package maulik.barcodescanner.ui
-
+import androidx.camera.camera2.interop.Camera2CameraInfo
 import maulik.barcodescanner.R
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
-import android.graphics.Rect // Added for crop calculation
+import android.graphics.Rect
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.hardware.camera2.CameraCaptureSession
-import android.hardware.camera2.CameraCharacteristics // Added for sensor characteristics
+import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
+import android.media.AudioManager
 import android.media.MediaActionSound
+import android.media.ToneGenerator
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
@@ -33,6 +40,8 @@ import androidx.exifinterface.media.ExifInterface
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import maulik.barcodescanner.database.AppDatabase
@@ -42,11 +51,12 @@ import java.io.InputStream
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import kotlin.math.abs
+import kotlin.math.sqrt
 
 /* ─────────────────────────  constants  ───────────────────────── */
 
 private const val ZOOM_RATIO_STANDARD = 1.0f
-// NEW: This factor controls the sensor crop for macro mode. 2.0f = 2x magnification.
 private const val MACRO_CROP_FACTOR = 1.25f
 private const val ZOOM_RATIO_WIDE = 0.6f
 
@@ -58,13 +68,14 @@ enum class CameraMode { STANDARD, MACRO, WIDE }
 /* ─────────────────────────  class  ───────────────────────── */
 
 @ExperimentalCamera2Interop
+@OptIn(androidx.camera.core.ExperimentalZeroShutterLag::class)
 class CameraController(
     private val ctx: Context,
     private val owner: LifecycleOwner,
     private val binding: ActivityBarcodeScanningBinding,
     private val scanCtrl: ScanController,
     private val scannerSDK: BarcodeScanningActivity.ScannerSDK
-) {
+) : SensorEventListener { // Implement the listener interface
 
     /* -------- state -------- */
 
@@ -81,16 +92,49 @@ class CameraController(
     private var isPortraitMode = true
     private var manualRotation = Surface.ROTATION_0
     private var ultrawideCameraId: String? = null
-    // NEW: Stores the full dimensions of the ultrawide sensor to calculate the crop.
     private var ultrawideActiveArraySize: Rect? = null
     private var captureInProgress = 0
 
+    /* --- Motion/Focus Gating State (NEW) --- */
+    private var sensorManager: SensorManager? = null
+    private var accelCurrent = 0f
+    private var accelLast = 0f
+    private var gyroCurrent = 0f
+    private var gyroLast = 0f
+    private var shakeScore = 0f
+    private var lastShakeTimestamp = 0L
+
+    @Volatile private var isAfLocked = false
+    @Volatile private var isDeviceStable = false
+    @Volatile private var isGating = false // True while waiting for stability/focus
+    @Volatile private var isFocusNudgePending = false
+    private var uiGracePeriodJob: Job? = null
+    private var stabilityCheckJob: Job? = null
+
+    /**
+     * Adjustable parameters for blur prevention.
+     *  - SHAKE_THRESHOLD: Weighted motion score above which the camera is considered moving.
+     *    Lower values make the system stricter (longer wait), higher values are looser.
+     *  - STABILITY_HOLD_MILLIS: How long the device must remain below the threshold (in ms)
+     *    before it's considered stable.
+     *  - MAX_WAIT_FOR_STABILITY_MILLIS: Maximum time to wait for stability/focus before giving up.
+     *  - MOTION_WEIGHTS: Relative weights for linear acceleration vs. angular velocity.
+     *  - OIS_ENABLED: Enable or disable optical image stabilization.
+     */
+    private val SHAKE_THRESHOLD: Float = 1.6f
+    private val STABILITY_HOLD_MILLIS: Long = 100L
+    private val MAX_WAIT_FOR_STABILITY_MILLIS: Long = 10000L
+    private val MOTION_WEIGHTS: Pair<Float, Float> = 1.0f to 0.05f
+    private val AUTOFOCUS_RETRIGGER_DELAY_MS: Long = 500L
+    private val UI_RED_TRANSITION_DELAY_MS: Long = 350L
+    private val OIS_ENABLED: Boolean = true
 
 
     /* ─────────────────────────  lifecycle  ───────────────────────── */
 
     fun startCamera(initialMode: CameraMode = CameraMode.STANDARD) {
         currentMode = initialMode
+        initShakeDetection() // NEW: begin accelerometer/gyro monitoring
 
         if (mediaActionSound == null) {
             mediaActionSound = MediaActionSound()
@@ -109,13 +153,17 @@ class CameraController(
         }
     }
 
+    /**
+     * MODIFIED: This function now initiates the focus/stability check (gating).
+     * The actual photo is taken by waitForReadyAndCapture().
+     */
     fun takePhotoForCurrentItem() {
-        if (scanCtrl.lastScannedValue == null || captureInProgress > 0) return
-        mediaActionSound?.play(MediaActionSound.SHUTTER_CLICK)
-        takePhotoInternal()
+        if (scanCtrl.lastScannedValue == null || captureInProgress > 0 || isGating) return
+        waitForReadyAndCapture()
     }
 
     fun release() {
+        stopShakeDetection() // NEW: unregister sensors
         cameraExecutor.shutdown()
         mediaActionSound?.release()
     }
@@ -189,7 +237,8 @@ class CameraController(
                 .setTargetRotation(rotation)
 
             val captureBuilder = ImageCapture.Builder()
-                .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                // MODIFIED: Use ZERO_SHOT_LAG for fastest capture, reducing motion blur.
+                .setCaptureMode(ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG)
                 .setTargetAspectRatio(streamRatio)
                 .setTargetRotation(rotation)
 
@@ -204,29 +253,24 @@ class CameraController(
                 ) {
                     super.onCaptureCompleted(session, request, result)
                     val afState = result.get(CaptureResult.CONTROL_AF_STATE)
-                    owner.lifecycleScope.launch(Dispatchers.Main) {
-                        if (currentMode == CameraMode.WIDE) {
-                            binding.focusBox.visibility = View.GONE
-                            scanCtrl.updateUiState()
-                        } else {
-                            binding.focusBox.visibility = View.VISIBLE
-                            when (afState) {
-                                CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED,
-                                CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED -> {
-                                    binding.focusBox.setBackgroundResource(R.drawable.focus_ring_focused)
-                                    scanCtrl.updateUiState()
-                                }
-                                CaptureResult.CONTROL_AF_STATE_PASSIVE_UNFOCUSED,
-                                CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED -> {
-                                    binding.focusBox.setBackgroundResource(R.drawable.focus_ring_error)
-                                    binding.tvStatusDisplay.text = "Too Close For Focus"
-                                    binding.focusBox.postDelayed({ startAfMetering() }, 500)
-                                }
-                                else -> { // Searching states
-                                    binding.focusBox.setBackgroundResource(R.drawable.focus_ring_searching)
-                                    scanCtrl.updateUiState()
-                                }
-                            }
+                    val lensState = result.get(CaptureResult.LENS_STATE)
+                    val focusDistance = result.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: 0f
+                    val minFocusDistance = camera?.cameraInfo
+                        ?.let { Camera2CameraInfo.from(it) }
+                        ?.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+
+                    // ✅ Hardened AF lock logic
+                    isAfLocked =
+                        (afState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
+                         afState == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED) &&
+                        (lensState == CaptureResult.LENS_STATE_STATIONARY) &&
+                        (focusDistance < (minFocusDistance * 0.99f))
+
+                    // The 'isDeviceStable' flag is updated by the sensor listener.
+                    // Now, update UI based on combined state, but only if not actively gating.
+                    if (!isGating) {
+                        owner.lifecycleScope.launch(Dispatchers.Main) {
+                            updateFocusRing()
                         }
                     }
                 }
@@ -237,13 +281,19 @@ class CameraController(
             captureExt.setCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE, LOCKED_WHITE_BALANCE)
             captureExt.setCaptureRequestOption(CaptureRequest.JPEG_QUALITY, 92.toByte())
 
-            // MODIFIED: This block now applies a sensor crop in MACRO mode instead of using zoom.
+            // NEW: Enable Optical Image Stabilization and disable conflicting Video Stabilization.
+            if (OIS_ENABLED) {
+                previewExt.setCaptureRequestOption(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON)
+                captureExt.setCaptureRequestOption(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON)
+                previewExt.setCaptureRequestOption(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+                captureExt.setCaptureRequestOption(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+            }
+
             if (currentMode == CameraMode.MACRO && ultrawideCameraId != null) {
                 Log.d(TAG, "Binding MACRO mode to ultrawide lens ID: $ultrawideCameraId")
                 previewExt.setPhysicalCameraId(ultrawideCameraId!!)
                 captureExt.setPhysicalCameraId(ultrawideCameraId!!)
 
-                // Apply sensor crop based on the new crop factor.
                 ultrawideActiveArraySize?.let { activeArray ->
                     val cropWidth = (activeArray.width() / MACRO_CROP_FACTOR).toInt()
                     val cropHeight = (activeArray.height() / MACRO_CROP_FACTOR).toInt()
@@ -266,6 +316,7 @@ class CameraController(
                 .addUseCase(preview)
                 .addUseCase(imageCapture!!)
                 .apply {
+                    // QR Scanner is unaffected by gating, as it's a separate use case.
                     if (currentMode != CameraMode.MACRO) {
                         addUseCase(buildAnalyzer(streamRatio, rotation))
                     }
@@ -275,13 +326,9 @@ class CameraController(
 
             try {
                 camera = provider.bindToLifecycle(owner, selector, group)
-
-                // MODIFIED: Zoom is now handled conditionally.
                 if (currentMode == CameraMode.MACRO) {
-                    // For MACRO mode, ensure zoom is 1.0f as cropping is handled by SCALER_CROP_REGION.
                     camera?.cameraControl?.setZoomRatio(1.0f)
                 } else {
-                    // For other modes, use the existing zoom constants.
                     val zoom = when (currentMode) {
                         CameraMode.WIDE -> ZOOM_RATIO_WIDE
                         else -> ZOOM_RATIO_STANDARD
@@ -295,12 +342,7 @@ class CameraController(
         }
     }
 
-    /**
-     * THIS IS THE NEW, SIMPLER FUNCTION.
-     * Updates the alpha of the mode buttons to highlight the active mode.
-     */
     private fun updateModeButtonStates() {
-        // Set the alpha for each button: 1.0f for active, 0.4f for inactive.
         binding.btnModeStandard.alpha = if (currentMode == CameraMode.STANDARD) 1.0f else 0.4f
         binding.btnModeMacro.alpha    = if (currentMode == CameraMode.MACRO) 1.0f else 0.4f
         binding.btnModeWide.alpha     = if (currentMode == CameraMode.WIDE) 1.0f else 0.4f
@@ -317,6 +359,12 @@ class CameraController(
     }
 
     /* ─────────────────────────  focus helpers  ───────────────────────── */
+    /**
+     * Adjustable central focus/metering area.
+     * - 0.05f (~5% of view) = very tight “spot focus”
+     * - 0.25f (~25% of view) = wider central zone
+     */
+    private val FOCUS_AREA_SIZE = 0.08f // starting at 8%
 
     private fun startAfMetering() {
         val ctrl = camera?.cameraControl ?: return
@@ -324,13 +372,166 @@ class CameraController(
             val factory = binding.cameraPreview.meteringPointFactory
             val p = factory.createPoint(
                 binding.cameraPreview.width / 2f,
-                binding.cameraPreview.height / 2f
+                binding.cameraPreview.height / 2f,
+                FOCUS_AREA_SIZE // adjustable focus zone
             )
-            val action = FocusMeteringAction.Builder(p, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
-                .setAutoCancelDuration(5, TimeUnit.SECONDS)
+            val action = FocusMeteringAction.Builder(
+                p,
+                FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
+            )
+                .setAutoCancelDuration(5, TimeUnit.SECONDS) // TODO: may need to remove auto-cancel if focus-lock is desired
                 .build()
             ctrl.startFocusAndMetering(action)
         }
+    }
+
+    /**
+     * Waits for both autofocus lock and device stability. If not achieved
+     * within the timeout, the capture is CANCELED. The shutter sound
+     * is played only upon successful capture.
+     */
+    private fun waitForReadyAndCapture() {
+        // If already ready, capture immediately.
+        if (isAfLocked && isDeviceStable) {
+            mediaActionSound?.play(MediaActionSound.SHUTTER_CLICK)
+            takePhotoInternal()
+            return
+        }
+
+        stabilityCheckJob?.cancel()
+        stabilityCheckJob = owner.lifecycleScope.launch {
+            isGating = true
+            playAckBeep() // Play a small beep to acknowledge the press
+            binding.focusBox.setBackgroundResource(R.drawable.focus_ring_error) // Show red ring while waiting
+
+            val startTime = System.currentTimeMillis()
+            while (System.currentTimeMillis() - startTime < MAX_WAIT_FOR_STABILITY_MILLIS) {
+                if (isAfLocked && isDeviceStable) {
+                    // Ready to shoot
+                    binding.focusBox.setBackgroundResource(R.drawable.focus_ring_focused)
+                    mediaActionSound?.play(MediaActionSound.SHUTTER_CLICK)
+                    takePhotoInternal()
+                    isGating = false
+                    updateFocusRing() // Restore normal UI updates
+                    return@launch
+                }
+                delay(50) // Check every 50ms
+            }
+
+            // If we reach here, we timed out; CANCEL the capture.
+            Log.w(TAG, "Capture CANCELED after waiting for focus/stability.")
+            isGating = false
+            tripleBeep() // Play error sound to notify user of cancellation
+            updateFocusRing() // Restore normal UI updates
+        }
+    }
+
+    /**
+     * Centralized logic to update the focus ring based on current state.
+     */
+    private fun updateFocusRing() {
+        if (currentMode == CameraMode.WIDE) {
+            binding.focusBox.visibility = View.GONE
+            return
+        }
+        binding.focusBox.visibility = View.VISIBLE
+
+        if (isAfLocked && isDeviceStable) {
+            // ---- CONDITION: READY ----
+            // We are stable, so cancel any pending job that would have turned the ring red.
+            uiGracePeriodJob?.cancel()
+            uiGracePeriodJob = null
+
+            // Set the ring to Green.
+            binding.focusBox.setBackgroundResource(R.drawable.focus_ring_focused)
+        } else {
+            // ---- CONDITION: NOT READY ----
+            // Only start a new "turn red" job IF one isn't already scheduled and running.
+            if (uiGracePeriodJob?.isActive != true) {
+                uiGracePeriodJob = owner.lifecycleScope.launch {
+                    // Wait for our grace period.
+                    delay(UI_RED_TRANSITION_DELAY_MS)
+
+                    // After the delay, if we are STILL not ready, turn the ring red.
+                    // This check is important in case we became ready during the delay.
+                    if (!isAfLocked || !isDeviceStable) {
+                        binding.focusBox.setBackgroundResource(R.drawable.focus_ring_error)
+                    }
+                }
+            }
+
+            // The separate focus nudging logic remains untouched and works as before.
+            if (!isAfLocked && !isFocusNudgePending) {
+                isFocusNudgePending = true
+                binding.focusBox.postDelayed({
+                    startAfMetering()
+                    isFocusNudgePending = false
+                }, AUTOFOCUS_RETRIGGER_DELAY_MS)
+            }
+        }
+        scanCtrl.updateUiState()
+    }
+
+
+    /* ─────────────────── SENSOR HANDLING (NEW) ─────────────────── */
+
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) { /* No-op */ }
+
+    override fun onSensorChanged(event: SensorEvent?) {
+        event ?: return
+        when (event.sensor.type) {
+            Sensor.TYPE_LINEAR_ACCELERATION -> {
+                val aMag = sqrt(event.values[0] * event.values[0] + event.values[1] * event.values[1] + event.values[2] * event.values[2]).toFloat()
+                accelLast = accelCurrent
+                accelCurrent = aMag
+            }
+            Sensor.TYPE_GYROSCOPE -> {
+                val gMag = sqrt(event.values[0] * event.values[0] + event.values[1] * event.values[1] + event.values[2] * event.values[2]).toFloat()
+                gyroLast = gyroCurrent
+                gyroCurrent = gMag
+            }
+        }
+        // Compute deltas and exponentially smooth the motion score
+        val deltaA = abs(accelCurrent - accelLast)
+        val deltaG = abs(gyroCurrent - gyroLast)
+        shakeScore = shakeScore * 0.9f + (MOTION_WEIGHTS.first * deltaA + MOTION_WEIGHTS.second * deltaG)
+
+        // Update stability flag based on score and time
+        if (shakeScore > SHAKE_THRESHOLD) {
+            lastShakeTimestamp = System.currentTimeMillis()
+            if (isDeviceStable) {
+                isDeviceStable = false
+                if (!isGating) owner.lifecycleScope.launch(Dispatchers.Main) { updateFocusRing() }
+            }
+        } else {
+            if (!isDeviceStable && System.currentTimeMillis() - lastShakeTimestamp >= STABILITY_HOLD_MILLIS) {
+                isDeviceStable = true
+                if (!isGating) owner.lifecycleScope.launch(Dispatchers.Main) { updateFocusRing() }
+            }
+        }
+    }
+
+    private fun initShakeDetection() {
+        if (sensorManager != null) return // Already initialized
+        sensorManager = ctx.getSystemService(Context.SENSOR_SERVICE) as SensorManager
+        lastShakeTimestamp = System.currentTimeMillis()
+        shakeScore = 0f
+        accelCurrent = 0f
+        gyroCurrent = 0f
+        isDeviceStable = false
+
+        sensorManager?.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)?.let {
+            sensorManager?.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
+        }
+        sensorManager?.getDefaultSensor(Sensor.TYPE_GYROSCOPE)?.let {
+            sensorManager?.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
+        }
+    }
+
+    private fun stopShakeDetection() {
+        stabilityCheckJob?.cancel()
+        sensorManager?.unregisterListener(this)
+        sensorManager = null
     }
 
     /* ─────────────────────────  photo capture  ───────────────────────── */
@@ -352,7 +553,6 @@ class CameraController(
             if (Build.VERSION.SDK_INT > Build.VERSION_CODES.P)
                 put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/$CUSTOM_PHOTO_ALBUM")
         }
-
         captureInProgress++
         ic.takePicture(
             ImageCapture.OutputFileOptions.Builder(
@@ -363,44 +563,46 @@ class CameraController(
             ContextCompat.getMainExecutor(ctx),
             object : ImageCapture.OnImageSavedCallback {
                 override fun onImageSaved(res: ImageCapture.OutputFileResults) {
-                    captureInProgress--
-                    res.savedUri?.let { uri ->
-                        owner.lifecycleScope.launch {
-                            if (currentMode != CameraMode.WIDE) cropCenterSquare(uri)
+                    val savedUri = res.savedUri
+                    if (savedUri == null) {
+                        Log.e(TAG, "Image save failed, resulted in a null URI.")
+                        captureInProgress--
+                        finishCapture()
+                        return
+                    }
 
-                            val tmpBmp = ctx.contentResolver.openInputStream(uri)?.use { istr ->
-                                BitmapFactory.decodeStream(istr)
-                            }
-                            val isSharp = tmpBmp?.let { isBitmapSharp(it) } ?: true
-                            tmpBmp?.recycle()
-
-                            if (!isSharp) {
-                                withContext(Dispatchers.IO) {
-                                    ctx.contentResolver.delete(uri, null, null)
-                                }
-                                tripleBeep()
-                                binding.focusBox.setBackgroundResource(R.drawable.focus_ring_error)
-                                binding.focusBox.postDelayed({
-                                    binding.focusBox.setBackgroundResource(R.drawable.focus_ring_focused)
-                                }, 500)
-                                finishCapture()
-                                return@launch
+                    // Launch a coroutine for simple post-processing.
+                    owner.lifecycleScope.launch {
+                        try {
+                            // If not in WIDE mode, perform the self-contained crop operation.
+                            if (currentMode != CameraMode.WIDE) {
+                                cropCenterSquare(savedUri)
                             }
 
+                            // The sharpness check is removed. We now save every photo.
                             withContext(Dispatchers.IO) {
                                 AppDatabase.getInstance(ctx)
                                     .photoDao()
                                     .insert(
                                         Photo(
                                             inventoryId = scanCtrl.lastScannedValue ?: return@withContext,
-                                            uri         = uri.toString(),
+                                            uri         = savedUri.toString(),
                                             takenAt     = System.currentTimeMillis()
                                         )
                                     )
                             }
+
+                        } catch (e: Exception) {
+                            Log.e(TAG, "Post-capture processing failed for URI: $savedUri", e)
+                        } finally {
+                            // This 'finally' block ensures that no matter what happens,
+                            // we clean up the capture state and re-enable the UI.
+                            withContext(Dispatchers.Main) {
+                                captureInProgress--
+                                finishCapture()
+                            }
                         }
                     }
-                    finishCapture()
                 }
 
                 override fun onError(e: ImageCaptureException) {
@@ -447,7 +649,6 @@ class CameraController(
                 list.sortBy { it.second }
                 ultrawideCameraId = list.firstOrNull()?.first
 
-                // NEW: Get and store the active array size for the identified ultrawide lens.
                 ultrawideCameraId?.let { id ->
                     val characteristics = mgr.getCameraCharacteristics(id)
                     ultrawideActiveArraySize = characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
@@ -464,8 +665,7 @@ class CameraController(
     private suspend fun cropCenterSquare(uri: Uri) = withContext(Dispatchers.IO) {
         try {
             val bytes: ByteArray =
-                ctx.contentResolver.openInputStream(uri)?.use(InputStream::readBytes)
-                    ?: return@withContext
+                ctx.contentResolver.openInputStream(uri)?.use(InputStream::readBytes) ?: return@withContext
             val exif = ExifInterface(bytes.inputStream())
             val rot = when (
                 exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
@@ -492,9 +692,10 @@ class CameraController(
             val y = (bmp.height - side) / 2
             var sq = Bitmap.createBitmap(bmp, x, y, side, side)
 
-            if (sq.width > 3000) {
+            // ✅ Scale down to 2750×2750 instead of 3000×3000
+            if (sq.width > 2750) {
                 val originalSq = sq
-                sq = Bitmap.createScaledBitmap(originalSq, 3000, 3000, true)
+                sq = Bitmap.createScaledBitmap(originalSq, 2750, 2750, true)
                 originalSq.recycle()
             }
 
@@ -518,91 +719,6 @@ class CameraController(
     }
 
 
-    /* ─────────────────────────  Image Analysis & Feedback  ───────────────────────── */
-
-    companion object {
-        /**
-         * Defines the percentage of the image's shortest side to use for blur detection.
-         * Set to 20% as requested.
-         */
-        private const val ANALYSIS_AREA_PERCENTAGE = 0.17f
-
-        /**
-         * The MAXIMUM dimension (width or height) for the analysis bitmap.
-         * Set to 768 as requested for a good balance of accuracy and performance.
-         */
-        private const val MAX_ANALYSIS_DIMENSION = 768
-    }
-
-    /**
-     * Checks if a bitmap is sharp by analyzing the variance of edge strengths in a
-     * dynamically sized, but resolution-capped, center crop of the image.
-     * The threshold is kept at 250.0 as requested.
-     */
-    private fun isBitmapSharp(src: Bitmap, threshold: Double = 220.0): Boolean {
-        // 1. Calculate the initial crop size based on the 20% area requirement.
-        val percentBasedSideLength = (minOf(src.width, src.height) * ANALYSIS_AREA_PERCENTAGE).toInt()
-
-        // 2. Cap the crop size to the 768px maximum dimension to ensure good performance.
-        val finalCropSideLength = minOf(percentBasedSideLength, MAX_ANALYSIS_DIMENSION)
-
-        if (finalCropSideLength < 32) {
-            Log.w(TAG, "isBitmapSharp: Analysis area is too small, skipping check.")
-            return true
-        }
-
-        // 3. Crop the center of the bitmap to analyze at full resolution.
-        val x = (src.width - finalCropSideLength) / 2
-        val y = (src.height - finalCropSideLength) / 2
-        val crop = Bitmap.createBitmap(src, x, y, finalCropSideLength, finalCropSideLength)
-
-        val w = crop.width
-        val h = crop.height
-        val pixels = IntArray(w * h)
-        crop.getPixels(pixels, 0, w, 0, 0, w, h)
-        crop.recycle()
-
-        // 4. Convert the crop to grayscale for edge detection.
-        val gray = IntArray(w * h)
-        for (i in 0 until w * h) {
-            val r = (pixels[i] shr 16) and 0xFF
-            val g = (pixels[i] shr 8) and 0xFF
-            val b = pixels[i] and 0xFF
-            gray[i] = (0.299 * r + 0.587 * g + 0.114 * b).toInt()
-        }
-
-        // 5. Apply the Sobel operator to find edge gradients.
-        var sum = 0.0
-        var sqSum = 0.0
-        val n = ((w - 2) * (h - 2)).toDouble()
-
-        for (i in 1 until h - 1) {
-            for (j in 1 until w - 1) {
-                val gx = (-1 * gray[(i - 1) * w + (j - 1)]) + (0 * gray[(i - 1) * w + j]) + (1 * gray[(i - 1) * w + (j + 1)]) +
-                        (-2 * gray[i * w + (j - 1)])       + (0 * gray[i * w + j])       + (2 * gray[i * w + (j + 1)]) +
-                        (-1 * gray[(i + 1) * w + (j - 1)]) + (0 * gray[i * w + j])       + (1 * gray[i * w + (j + 1)])
-
-                val gy = (-1 * gray[(i - 1) * w + (j - 1)]) + (-2 * gray[(i - 1) * w + j]) + (-1 * gray[(i - 1) * w + (j + 1)]) +
-                        (0 * gray[i * w + (j - 1)])        + (0 * gray[i * w + j])        + (0 * gray[i * w + (j + 1)]) +
-                        (1 * gray[(i + 1) * w + (j - 1)])  + (2 * gray[i * w + j])  + (1 * gray[i * w + (j + 1)])
-
-                val g = kotlin.math.sqrt((gx * gx + gy * gy).toDouble())
-                sum += g
-                sqSum += g * g
-            }
-        }
-
-        // 6. Calculate the variance of the gradients.
-        val variance = if (n > 0) (sqSum - (sum * sum) / n) / n else 0.0
-
-        Log.d(TAG, "isBitmapSharp: Analysis Area: ${finalCropSideLength}x${finalCropSideLength}. Sharpness Variance: $variance (Threshold: $threshold)")
-        return variance > threshold
-    }
-
-    /**
-     * Plays a distinct, three-beep error sound.
-     * This is a 'suspend' function to avoid blocking the main UI thread.
-     */
     private suspend fun tripleBeep() {
         val volume = 100 // ToneGenerator.MAX_VOLUME
         val toneType = android.media.ToneGenerator.TONE_CDMA_SOFT_ERROR_LITE
@@ -617,6 +733,23 @@ class CameraController(
             Log.e(TAG, "tripleBeep failed", e)
         } finally {
             tg.release()
+        }
+    }
+
+    /* ─────────────────────────  Image Analysis & Feedback  ───────────────────────── */
+
+
+    /**
+     * NEW: Plays a short, single beep to acknowledge a gated shutter press.
+     */
+    private fun playAckBeep() {
+        try {
+            // Using ToneGenerator for a simple, non-shutter sound
+            val tg = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 75)
+            tg.startTone(ToneGenerator.TONE_PROP_BEEP, 150)
+            // No need to release immediately, it's handled by the system
+        } catch (e: Exception) {
+            Log.e(TAG, "playAckBeep failed", e)
         }
     }
 }
